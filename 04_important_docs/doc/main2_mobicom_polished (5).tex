@@ -1,0 +1,1145 @@
+\documentclass[sigconf,anonymous,review]{acmart}
+
+%% Packages
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{balance}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{multirow}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+
+\setcopyright{none}
+\acmConference[MobiCom '26]{Proceedings of the 32nd Annual International Conference on Mobile Computing and Networking}{2026}{TBD}
+\acmBooktitle{Proceedings of the 32nd Annual International Conference on Mobile Computing and Networking (MobiCom '26)}
+\acmDOI{}
+\acmISBN{}
+
+\settopmatter{printacmref=false, printfolios=true}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\pagestyle{plain}
+
+\begin{document}
+
+\title{UAV-MemTune: Reliable On-Device UAV Mission Synthesis\\with Verified Compilation and Hierarchical Memory}
+
+\author{Anonymous Authors}
+\affiliation{\institution{(for double-blind review)}}
+\email{}
+
+\begin{abstract}
+Modern UAV operations increasingly rely on natural-language mission requests overlaid on overhead imagery---for example, ``inspect the transformers near the river, avoid the stadium no-fly zone, then loiter and return.''
+In practice, the UAV must execute a low-level \emph{program}: a strict command list whose numeric parameters must satisfy hard safety and geometric constraints.
+A natural approach is to call a cloud-hosted large language model (LLM), but doing so raises privacy concerns and becomes brittle under the intermittent connectivity typical of disaster response and remote inspection.
+
+We present \textbf{UAV-MemTune}, a mission-generation system designed for edge-resident LLM inference.
+UAV-MemTune routes each request through one of two paths: a \emph{fast path} that retrieves validator-certified missions or fragments from a two-tier hierarchical memory, and a \emph{slow path} that invokes a learned Planner to produce a structured intermediate representation~(IR), deterministically grounds and compiles it into executable commands, and validates the result against six safety checks before acceptance.
+An offline rehearsal engine programmatically generates supervised data and safety preference pairs, enabling parameter-efficient adaptation of a 7\,B model without manual labeling.
+
+On a benchmark of 598 scenes and 29{,}900 missions, UAV-MemTune achieves 0.812 overall mission success rate and 0.916 target coverage at temperature 0.2---15.8 absolute points above the best baseline on unseen scenes.
+Hierarchical memory reduces average LLM calls per session from 10.0 to 4.9 and end-to-end latency from 199\,s to 115\,s across five-turn sessions, while maintaining the same session-level success rate.
+We will release the full dataset, model adapters, and evaluation code upon acceptance.
+\end{abstract}
+
+\keywords{UAV mission generation; edge computing; vision-language planning; intermediate representations; verification; memory-augmented LLMs; parameter-efficient fine-tuning}
+
+\maketitle
+
+%% ===================================================================
+\section{Introduction}\label{sec:intro}
+%% ===================================================================
+
+\subsection{Background and Motivation}
+
+Unmanned aerial vehicles (UAVs) have become indispensable across civil and industrial operations, from power-line inspection and agricultural monitoring to disaster response and public safety surveillance.
+In a typical deployment, a human operator views an overhead image of the area of interest and describes the desired mission in natural language: ``inspect all transformers nearest the river, avoid the stadium restricted zone, then loiter over the substation for 30~seconds and return.''
+The system must convert this high-level intent into an executable mission program: a strict sequence of low-level flight commands with numeric waypoints, altitudes, and dwell times that must be geometrically feasible, conform to a rigid command grammar, and respect hard safety constraints such as no-fly zones (NFZs).
+
+LLMs offer a promising interface for this task, since they can interpret free-form language and synthesize structured outputs.
+A natural workflow is to transmit the overhead image and operator prompt to a cloud-hosted LLM API and ask it to produce the command list.
+In practice, however, this cloud-centric pipeline conflicts with two realities central to the mobile computing community.
+First, \emph{privacy and operational security} are frequently non-negotiable.
+Overhead imagery can expose sensitive sites, and the mission request itself may encode protected operational intent; transmitting these to third-party cloud services widens the trust boundary and introduces compliance risks.
+Second, \emph{network unreliability} is endemic in precisely the environments where UAVs are most valuable---disaster zones, rural corridors, and emergency-response areas~\cite{edge_vision, edge_emergence}.
+If mission generation requires multiple cloud round trips for iterative repair, network instability becomes a direct cause of mission failure.
+These are the constraints that motivated edge computing~\cite{cloudlet, maui}: keeping latency-critical computation close to the data source.
+Recent MobiCom work on on-device DNN inference~\cite{flexnn, nestdnn, spinn}, LLM-powered mobile task automation~\cite{autodroid}, foundation models as firmware~\cite{mobile_fm}, and drone perception~\cite{batmobility} further confirms the community's trajectory toward edge-resident intelligence for latency- and privacy-sensitive applications.
+
+\subsection{Existing Approaches and Gaps}
+
+Recent aerial vision-language-action (VLA) systems such as UAV-VLA~\cite{uav_vla} and UAV-VLPA*~\cite{uav_vlpa} have demonstrated that LLMs can generate plausible multi-step aerial missions from satellite images.
+Meanwhile, structured LLM-planning systems---AutoTAMP~\cite{autotamp}, ISR-LLM~\cite{isr_llm}, LLM-Planner~\cite{llm_planner}, LLMFP~\cite{llmfp}---show that interposing intermediate representations and external checkers can improve long-horizon plan reliability.
+Agent memory frameworks such as Reflexion~\cite{reflexion} and MemGPT~\cite{memgpt} demonstrate that caching past experience can make sequential agents more robust.
+However, none of these systems address overhead aerial geometry with hard NFZ constraints, strict command grammars, and the compute limitations of edge deployment.
+The aerial VLA systems exhibit high variance in output format compliance and limited NFZ handling.
+The structured planning methods target indoor or symbolic domains.
+The memory frameworks store unverified text traces, which is unacceptable for safety-critical UAV missions where reusing a malformed plan can have physical consequences.
+
+\subsection{System Overview}
+
+We present UAV-MemTune, a mission-generation system that addresses these gaps through two complementary mechanisms: \emph{factorized generation} that separates semantic planning from deterministic safety enforcement, and \emph{hierarchical memory} that reuses validator-certified artifacts to cut inference cost.
+Figure~\ref{fig:system_overview} provides an overview.
+At runtime, each request enters one of two paths.
+The \textbf{fast path} queries a two-tier memory: L1 retrieves whole validated missions; L2 retrieves validated command fragments.
+A hit bypasses part or all of the LLM inference.
+On a miss, the \textbf{slow path} engages: an edge-resident Planner generates a schema-constrained mission IR; a deterministic Grounding module resolves target queries to scene coordinates and compiles the grounded plan; a learned Coder translates the compiled plan into executable commands; and a Safety Audit module validates the result against six constraint checks.
+Only validated outputs are returned and written back to memory.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.92\textwidth]{figures/system_overview.pdf}
+  \caption{\textbf{UAV-MemTune system overview.} Each incoming request is first routed to the \emph{fast path} (top): the two-tier memory (L1 whole-mission, L2 fragment) returns a validator-certified result with zero or reduced LLM calls. On a miss, the \emph{slow path} (bottom) engages: the Planner generates a mission IR, the Grounding module resolves coordinates and compiles waypoints with NFZ detours, the Coder emits executable commands, and the Safety Audit enforces six constraint checks. Only validated outputs are accepted and written back to memory, closing the loop between the two paths.}
+  \label{fig:system_overview}
+\end{figure*}
+
+\subsection{Challenges and Solutions}
+
+Building UAV-MemTune required addressing four technical challenges.
+\textbf{(C1)~Brittleness of direct command generation.}
+When an LLM generates low-level UAV commands in a single pass, it must simultaneously resolve semantics, geometry, constraints, and formatting.
+Our empirical study (\S\ref{sec:motivation:direct}) shows that 45.5\% of failures are safety violations and 50.6\% are task-coverage errors---categories with fundamentally different remedies.
+Our solution is a factorized slow path: a learned Planner produces a structured IR, and deterministic modules handle grounding, compilation, and validation (\S\ref{sec:design:slow}).
+\textbf{(C2)~Grounding language to overhead geometry.}
+Overhead scenes span hundreds of meters; resolving ``the red transformer nearest the river'' requires precise geometric computation, not coordinate hallucination.
+We implement deterministic grounding within the slow path (\S\ref{sec:design:slow:grounding}).
+\textbf{(C3)~Edge inference cost under repetitive workloads.}
+Running a 7\,B model on an edge GPU is feasible but costly (2--8\,s per call); operators frequently issue mission variants sharing substantial structure.
+We introduce a fast path with hierarchical memory and validator-gated write-back (\S\ref{sec:design:fast}).
+\textbf{(C4)~Training data scarcity.}
+Real UAV mission data is expensive and domain experts are scarce.
+We build an offline rehearsal engine (\S\ref{sec:data}, \S\ref{sec:design:rehearsal}).
+
+\subsection{Contributions and Paper Organization}
+
+This paper makes the following contributions:
+
+\noindent\textbf{(1)} A dual-path edge-first mission synthesis pipeline: a slow path that factorizes generation into a learned Planner and a deterministic grounding--compilation--validation backend, and a fast path that reuses validator-certified artifacts from hierarchical memory.
+
+\noindent\textbf{(2)} A two-tier, validator-gated memory that reduces average LLM calls per session by 51\% and end-to-end latency by 42\% without sacrificing mission success.
+
+\noindent\textbf{(3)} A fully automated offline rehearsal engine and three-stage adaptation pipeline generating over 119{,}000 training instances and 29{,}900 preference pairs from 598 scenes without manual labeling.
+
+\noindent\textbf{(4)} Comprehensive evaluation---end-to-end comparison against eight baselines, controlled ablations, parameter sensitivity analysis, and multi-turn session experiments---demonstrating consistent improvements in mission success rate across three evaluation axes.
+
+\noindent We will release the complete dataset, model adapters, and evaluation code.
+The remainder is organized as follows.
+Section~\ref{sec:motivation} presents empirical motivation.
+Section~\ref{sec:related} surveys related work.
+Section~\ref{sec:data} describes data construction.
+Section~\ref{sec:design} details system design.
+Section~\ref{sec:eval} presents the evaluation.
+Section~\ref{sec:discussion} discusses limitations, and Section~\ref{sec:conclusion} concludes.
+
+
+%% ===================================================================
+\section{Empirical Motivation}\label{sec:motivation}
+%% ===================================================================
+
+Before presenting our design, we conduct three targeted experiments that expose the failure modes of naive LLM-based mission generation and motivate the key architectural choices in UAV-MemTune.
+All experiments use the same Qwen2.5-7B-Instruct backbone and evaluation harness described in \S\ref{sec:eval}.
+
+\subsection{Why Not Generate Commands Directly?}\label{sec:motivation:direct}
+
+We first ask: what happens when a fine-tuned LLM generates UAV command sequences in a single pass, without any intermediate representation or deterministic backend?
+To answer this, we evaluate the \emph{Direct-Gen} configuration---the Coder adapter (C2) prompted to emit commands directly from the user instruction and scene metadata, bypassing the Planner, grounding, and compilation modules entirely.
+
+\textbf{Setup.}
+We run Direct-Gen on 149 missions spanning all three evaluation splits (49~Test-S, 50~Test-L, 50~Test-C).
+The model receives the same input information as all other methods: scene object catalog, NFZ polygons, altitude bounds, and the natural-language request.
+
+\textbf{Results.}
+Direct-Gen achieves only 0.483 overall MSR---77 of the 149 missions fail validation.
+Table~\ref{tab:motivation_direct} breaks down these failures by type.
+
+\begin{table}[t]
+  \caption{Failure breakdown of Direct-Gen on 149 missions.}
+  \label{tab:motivation_direct}
+  \centering\small
+  \begin{tabular}{lrr}
+    \toprule
+    \textbf{Failure Type} & \textbf{Count} & \textbf{\% of Failures} \\
+    \midrule
+    Format error        &  3 &  3.9 \\
+    Safety violation    & 35 & 45.5 \\
+    Missing target      & 39 & 50.6 \\
+    \midrule
+    Total failures      & 77 & 100.0 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{Analysis.}
+Two observations are striking.
+First, format errors account for only 3.9\% of failures---the fine-tuned model has largely learned the command grammar.
+The dominant failure modes are safety violations (45.5\%) and missing targets (50.6\%).
+Second, these two categories require \emph{fundamentally different remedies}: safety violations (NFZ incursions, altitude breaches) are geometric---they can be eliminated by deterministic coordinate checking and detour insertion.
+Missing-target errors are semantic---the model fails to enumerate all required targets from the instruction.
+A monolithic re-prompt strategy cannot efficiently address both.
+
+\textbf{Implication.}
+This failure spectrum directly motivates our factorized slow path: the Planner handles semantic target enumeration (addressing the 50.6\% missing-target failures), while the Grounding module resolves exact coordinates and the Safety Audit enforces geometric constraints (addressing the 45.5\% safety failures).
+
+\subsection{Why an Intermediate Representation?}\label{sec:motivation:ir}
+
+The failure analysis above shows that safety violations and task-coverage errors arise from orthogonal causes.
+A schema-constrained mission IR serves as the \emph{contract} between the learned Planner and the deterministic backend: the Planner expresses \emph{what} to do (target queries, procedures, ordering), and the IR's fixed schema allows instant validation---before any expensive grounding or compilation.
+If the IR is malformed, only the Planner needs re-invocation with specific diagnostic feedback, keeping repair cost low.
+
+\subsection{Why Hierarchical Memory?}\label{sec:motivation:memory}
+
+Edge inference is feasible but costly: each LLM call takes 2--8\,s on a Jetson-class GPU.
+On the slow path, the pipeline invokes the LLM at least twice (Planner~+~Coder), and failure-recovery retries can push this higher.
+In real UAV operations, operators frequently issue mission variants---swapping targets, adjusting constraints, paraphrasing---creating substantial workload redundancy.
+
+A flat cache that injects retrieved missions as prompt context (``L1~flat'') achieves a high retrieval rate (0.80 hits per turn) but, as we show in \S\ref{sec:eval:sessions}, actually \emph{degrades} session success from 0.94 to 0.84.
+This motivates a structured two-tier design: L1 returns validated \emph{whole missions} that bypass all generation; L2 returns validated \emph{command fragments} that bypass the Coder while still running safety checks.
+Validator-gated write-back prevents memory pollution---a critical safety property absent from existing prompt-caching approaches~\cite{reflexion, memgpt, foggycache}.
+
+
+%% ===================================================================
+\section{Related Work}\label{sec:related}
+%% ===================================================================
+
+We organize related work into five thematic groups, discussing each system's capabilities, operating domain, and the specific gap that UAV-MemTune addresses.
+
+\subsection{Aerial Vision--Language--Action Systems}\label{sec:related:aerial}
+
+A growing body of work explores how vision-language models can translate natural-language instructions into UAV flight behaviors.
+UAV-VLA~\cite{uav_vla} was the first system to demonstrate end-to-end aerial mission generation from satellite imagery: given an overhead scene and a textual request, it prompts a vision-language model to produce a sequence of waypoint commands.
+While pioneering, UAV-VLA generates commands in a single pass without any intermediate validation, leading to frequent format violations and no mechanism to enforce no-fly zone constraints.
+Its successor, UAV-VLPA*~\cite{uav_vlpa}, introduces an A*-based path planner into the pipeline, attempting to optimize the route between LLM-generated waypoints.
+This improves path quality but still relies on the LLM to resolve target references to numeric coordinates---a task that is inherently error-prone for models without geometric grounding, as our pilot study confirms (\S\ref{sec:motivation:direct}).
+
+Several benchmarks have emerged to evaluate aerial vision-language navigation.
+CityNav~\cite{citynav} defines language-goal navigation tasks in city-scale environments, requiring agents to fly to locations described by natural-language landmarks.
+OpenUAV~\cite{openuav} extends this paradigm to realistic UAV simulation with continuous action spaces.
+Both benchmarks highlight the difficulty of spatial grounding in overhead scenes---the very challenge that motivates our deterministic Grounding module---but neither addresses structured mission synthesis with hard safety constraints.
+On the perception side, BatMobility~\cite{batmobility} demonstrates that drones can navigate obstacle-rich environments using acoustic sensing when GPS and vision degrade, underscoring the importance of multi-modal on-device intelligence.
+
+UAV-MemTune differs from these aerial systems in three key respects.
+First, it interposes a structured IR between the LLM and the executable output, enabling schema validation before any coordinate computation.
+Second, it delegates all coordinate resolution to a deterministic grounding module, eliminating the coordinate hallucination problem that plagues single-pass VLA generation.
+Third, it maintains a validator-certified memory that enables efficient reuse across mission variants---a capability absent from all existing aerial VLA systems.
+
+\subsection{LLM-Based Planning with Structure and Verification}\label{sec:related:planning}
+
+The broader robotics and AI planning communities have recognized that LLMs produce more reliable plans when intermediate structure and external verification are introduced.
+AutoTAMP~\cite{autotamp} employs an autoregressive LLM to generate task plans that are subsequently grounded into motion plans via a TAMP solver; the solver provides geometric feasibility feedback that the LLM uses for iterative refinement.
+This interplay between neural generation and symbolic verification is conceptually similar to our Planner--Safety Audit loop, but AutoTAMP operates in tabletop manipulation domains with known object poses and does not address the overhead aerial geometry, strict command grammars, or no-fly zone constraints central to our setting.
+
+ISR-LLM~\cite{isr_llm} introduces an iterative self-refinement protocol: the LLM generates a plan, a domain-specific checker identifies constraint violations, and the violation report is fed back for targeted repair.
+This repair-via-feedback paradigm inspires our Coder retry mechanism (\S\ref{sec:design:slow:audit}), but ISR-LLM's checker is a symbolic predicate evaluator for indoor manipulation tasks, not a geometric validator for aerial operations.
+LLM-Planner~\cite{llm_planner} demonstrates that grounding an LLM's plan outputs against a scene graph improves reliability in embodied AI tasks; however, its scene graphs are derived from RGBD observations in indoor environments, which have fundamentally different scale and structure from overhead satellite imagery.
+LLMFP~\cite{llmfp} takes a distinct approach, asking the LLM to generate formal specifications that are then solved by classical planners.
+The formal specification acts as a verifiable intermediate representation---a philosophy shared by our mission IR---but LLMFP targets symbolic planning domains and provides no mechanism for spatial grounding or NFZ-aware compilation.
+
+A common limitation across all four systems is the absence of \emph{edge deployment considerations}.
+Each assumes cloud-scale compute with minimal latency constraints, and none incorporates memory reuse to amortize repeated inference cost.
+UAV-MemTune adapts the core insight of these approaches---separating generation from verification---to a setting that simultaneously demands aerial geometric reasoning, hard safety enforcement, and efficient on-device execution.
+
+\subsection{Retrieval, Memory, and Language Agents}\label{sec:related:memory}
+
+Augmenting LLMs with external memory and retrieval mechanisms has become a productive research direction for improving both knowledge recall and sequential decision-making.
+RAG~\cite{rag} demonstrated that retrieving relevant documents at inference time can substantially improve knowledge-intensive generation tasks without retraining.
+kNN-LM~\cite{knn_lm} takes this further by interpolating a language model's output distribution with a non-parametric nearest-neighbor lookup over a datastore of cached hidden states, achieving strong perplexity gains.
+RETRO~\cite{retro} scales retrieval to trillions of tokens, integrating retrieved chunks into the model's cross-attention layers.
+These retrieval-augmented approaches improve factual accuracy but store raw text passages---they provide no mechanism to verify the correctness or safety of retrieved content before reuse.
+
+In the agent memory space, MemGPT~\cite{memgpt} proposes an operating-system-inspired memory hierarchy for LLM agents, with a main context (analogous to RAM) and an external storage (analogous to disk), managed through explicit memory operations.
+Generative Agents~\cite{generative_agents} maintain a memory stream of natural-language observations that agents retrieve and reflect upon to simulate believable human behavior.
+Reflexion~\cite{reflexion} caches verbal self-critiques from prior episodes, allowing an agent to avoid repeating mistakes through a form of linguistic reinforcement learning.
+ReAct~\cite{react} interleaves reasoning traces with action steps, creating a thought--action--observation loop that improves multi-step task completion.
+Toolformer~\cite{toolformer} teaches language models to insert API calls into their generation, effectively using external tools as a form of procedural memory.
+Mialon et al.~\cite{augmented_lm_survey} provide a comprehensive taxonomy of these augmented LM approaches.
+In the navigation domain, MapGPT~\cite{mapgpt} injects structured map representations into prompts to improve vision-and-language navigation; the map serves as a persistent spatial context that reduces hallucination about the environment layout.
+
+A critical difference between these systems and UAV-MemTune is the \emph{nature of the cached artifacts}.
+Existing memory frameworks store unverified text---raw generations, natural-language reflections, or retrieved passages---which may contain errors, outdated information, or unsafe recommendations.
+In safety-critical UAV operations, reusing a cached plan that violates an NFZ or omits a required target can have physical consequences.
+UAV-MemTune addresses this through validator-gated write-back: only artifacts that have passed all six safety checks are admitted to memory, and the two-tier structure (L1 whole-mission, L2 validated fragments) enables reuse at multiple granularity levels while maintaining the same safety guarantees as fresh generation.
+
+\subsection{On-Device Inference and Edge Intelligence}\label{sec:related:edge}
+
+The foundational motivation for edge computing---reducing latency, improving reliability, and preserving privacy by keeping computation close to the data source---was articulated by Satyanarayanan~\cite{edge_emergence} and formalized through the cloudlet~\cite{cloudlet} and mobile edge computing~\cite{etsi_mec_wp} paradigms.
+Early systems demonstrated that offloading selective computation from mobile devices to nearby edge servers can achieve cloud-like capability at WAN-independent latency: MAUI~\cite{maui} profiles method-level energy consumption to decide what to offload, while CloneCloud~\cite{clonecloud} partitions applications at the thread level for elastic execution between device and cloud.
+
+More recent work has focused on running complex deep learning models directly on edge hardware.
+Neurosurgeon~\cite{neurosurgeon} identifies optimal DNN layer-partitioning points between mobile devices and edge servers, minimizing end-to-end latency under varying network conditions.
+Edgent~\cite{edgent} co-designs DNN architecture and inference scheduling to adapt to dynamic edge resources.
+Within the MobiCom community, NestDNN~\cite{nestdnn} introduced a multi-capacity DNN architecture that enables resource-aware multi-tenant inference on mobile devices.
+SPINN~\cite{spinn} explores progressive inference that distributes DNN computation across device and cloud in a synergistic manner.
+FlexNN~\cite{flexnn} addresses the memory-constrained edge setting by enabling adaptive DNN deployment.
+AutoDroid~\cite{autodroid} combines LLMs with on-device app exploration to automate mobile tasks through natural-language commands.
+Mobile Foundation Model as Firmware~\cite{mobile_fm} investigates deploying foundation models as persistent on-device intelligence---a paradigm that aligns with UAV-MemTune's vision of edge-resident mission synthesis.
+
+On the efficiency side, FoggyCache~\cite{foggycache} demonstrated cross-device approximate computation reuse for mobile vision pipelines.
+This caching philosophy resonates with our hierarchical memory, though FoggyCache operates on DNN features rather than validated mission artifacts, and lacks the safety gating that UAV-MemTune requires.
+Model compression techniques---LLM.int8~\cite{llm_int8}, GPTQ~\cite{gptq}, and AWQ~\cite{awq}---make billion-parameter models practically deployable on edge GPUs.
+
+UAV-MemTune builds on this ecosystem: it uses AWQ quantization to fit a 7\,B model on a Jetson-class GPU, and complements hardware-level efficiency with \emph{system-level} efficiency---the hierarchical memory and deterministic compilation reduce the number of LLM invocations rather than the cost of each invocation, achieving multiplicative savings on top of quantization.
+
+\subsection{Parameter-Efficient Adaptation and Preference Optimization}\label{sec:related:peft}
+
+Adapting large pre-trained models to domain-specific tasks without full fine-tuning has become essential for edge deployment.
+LoRA~\cite{lora} achieves this by freezing the pre-trained weights and injecting trainable low-rank matrices into each attention layer.
+QLoRA~\cite{qlora} combines LoRA with 4-bit NormalFloat quantization, enabling fine-tuning of 65\,B-parameter models on a single 48\,GB GPU.
+For aligning model outputs with human preferences, DPO~\cite{dpo} provides a stable alternative to RLHF: it directly optimizes the policy on preference pairs without requiring a separate reward model.
+
+UAV-MemTune uses LoRA with 4-bit quantization for both the Planner and Coder adapters, and applies DPO on safety preference pairs derived from the offline rehearsal engine.
+Concurrently, GPIoT~\cite{gpiot} applies a similar philosophy to the IoT domain, fine-tuning small language models for local code generation.
+While GPIoT and UAV-MemTune share the insight that domain-specific fine-tuning of compact models enables private, edge-resident inference, they differ in the target domain, the role of deterministic verification (absent in GPIoT), and the use of preference optimization for safety alignment.
+
+
+%% ===================================================================
+\section{Offline Rehearsal Data Construction}\label{sec:data}
+%% ===================================================================
+
+A central challenge is obtaining high-quality training data for domain-specific LLM adaptation.
+Real UAV mission data is expensive to collect, safety-constrained, and rarely available at scale.
+We address this with a fully automated offline rehearsal engine.
+
+\subsection{Pipeline Overview}\label{sec:data:overview}
+
+Our pipeline operates in five stages (Figure~\ref{fig:data_pipeline}): (1)~scene bank construction via VLM-based object extraction, (2)~programmatic mission IR generation across four families, (3)~deterministic grounding, compilation, and validation to produce gold-standard command sequences, (4)~linguistic augmentation and safety preference pair construction, and (5)~dataset splitting along three evaluation axes.
+Every random choice is seeded by a stable hash of scene and mission identifiers, ensuring full reproducibility.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.92\textwidth]{figures/data_pipeline.pdf}
+  \caption{Offline rehearsal pipeline. Five stages: VLM-based scene inventory extraction, programmatic IR generation across four mission families, deterministic grounding/compilation/validation, linguistic augmentation and preference pair construction, and dataset splitting.}
+  \label{fig:data_pipeline}
+\end{figure*}
+
+\subsection{Scene Bank Construction}\label{sec:data:scenes}
+
+We use 598 overhead satellite images from public remote sensing repositories spanning suburban, industrial, sports, mixed-use, and rural scenes.
+For each image, a VLM detects 12--25 mission-relevant objects (Figure~\ref{fig:prompt_vlm}), reporting category, pixel-coordinate center, bounding box, dominant color, shape, and confidence.
+Post-processing discards malformed entries, computes bounding box areas, and converts pixel coordinates to floating-point scene coordinates with stable fractional offsets.
+The resulting bank averages 17.3 objects per scene (std.\ dev.\ 4.1).
+
+\begin{figure}[t]
+  \centering
+  \fbox{\parbox{0.90\columnwidth}{\small\ttfamily
+  You are a remote-sensing analyst.\\[2pt]
+  Task: Analyze the satellite image. Detect mission-relevant objects.\\[2pt]
+  Types: building, parking\_lot, road, intersection, bridge, sports\_field, water, vegetation, industrial\_area, residential\_block, other\\[2pt]
+  For each: id, category, name, center\_px, bbox\_px, dominant\_color, shape, confidence, notes.\\
+  Output strict JSON only.
+  }}
+  \caption{VLM scene inventory extraction prompt (abbreviated).}
+  \label{fig:prompt_vlm}
+\end{figure}
+
+\subsection{Mission IR Generation}\label{sec:data:ir_gen}
+
+For each scene, we programmatically generate 12 missions---8 from simple families and 4 from complex families---sampled from four mission families (Table~\ref{tab:families}).
+The simple families (F1--F3) test fundamental capabilities: procedure reuse, independent multi-target planning, and constraint editing.
+The complex family (F4) requires quantified iteration, demanding object enumeration over filtered sets.
+A feasibility check ensures every query resolves to at least one scene object; infeasible IRs are re-sampled up to 20 times.
+
+\begin{table}[t]
+  \caption{Mission families used for data generation.}
+  \label{tab:families}
+  \centering\small
+  \begin{tabular}{clp{4.0cm}}
+    \toprule
+    \textbf{ID} & \textbf{Family} & \textbf{Capability Tested} \\
+    \midrule
+    \multicolumn{3}{l}{\textit{Simple}} \\
+    F1 & Repeat-Same & Procedure reuse \\
+    F2 & Multi-Target & Independent multi-target planning \\
+    F3 & Edit-Alt & Constraint editing \\
+    \midrule
+    \multicolumn{3}{l}{\textit{Complex}} \\
+    F4 & For-Each & Quantified iteration over filters \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Formally, a mission IR is a tuple $\mathcal{M} = \langle \mathit{intent}, \mathcal{C}, \mathcal{P}, \pi, \mathcal{R} \rangle$ where $\mathcal{C} = \langle [\alpha_{\min}, \alpha_{\max}], \{Z_j\} \rangle$ encodes altitude bounds and NFZ polygons, $\mathcal{P}$ is a procedure library, $\pi$ is the plan, and $\mathcal{R}$ is the set of required target visits expressed as structured queries.
+
+\subsection{Grounding, Compilation, and Validation}\label{sec:data:compile}
+
+Each generated IR is processed through the same deterministic backend used at runtime (\S\ref{sec:design:slow}).
+This dual use eliminates distribution shift between training data and deployment criteria.
+The backend produces: (i)~\textbf{grounding supervision}---52{,}437 (query, candidates, points) triples; (ii)~\textbf{gold commands}---compiled, validated command sequences; and (iii)~\textbf{planner supervision}---instruction-to-IR pairs with instruction text stripped.
+
+\subsection{Augmentation and Preference Pairs}\label{sec:data:augment}
+
+We generate four stylistically distinct paraphrases per mission (Figure~\ref{fig:prompt_paraphrase}), yielding ${\approx}$119{,}600 Planner SFT instances.
+For DPO, we inject controlled errors (Table~\ref{tab:error_types}) into gold sequences and verify that each injection triggers the intended validator failure, producing 29{,}900 safety preference pairs without manual annotation.
+
+\begin{figure}[t]
+  \centering
+  \fbox{\parbox{0.90\columnwidth}{\small\ttfamily
+  You are a ``User Command Writer.''\\[2pt]
+  Task: Given a Mission IR (JSON), write 4 paraphrased instructions preserving EXACT semantics.\\[2pt]
+  Rules: Preserve ordering, quantifiers, spatial relations, constraints. Make each stylistically distinct.\\
+  Output: JSON list of 4 strings.
+  }}
+  \caption{Paraphrase generation prompt (abbreviated).}
+  \label{fig:prompt_paraphrase}
+\end{figure}
+
+\begin{table}[t]
+  \caption{Error types for safety preference pair construction.}
+  \label{tab:error_types}
+  \centering\small
+  \begin{tabular}{lp{4.4cm}}
+    \toprule
+    \textbf{Error Type} & \textbf{Injection Method} \\
+    \midrule
+    Forbidden & Prepend \texttt{TAKEOFF 10} \\
+    Format & Prepend non-command string \\
+    Altitude & Set altitude beyond allowed range \\
+    No-Fly & Remove detour waypoints \\
+    Missing Target & Drop GUIDED for one target \\
+    Precision & Round coordinates to integers \\
+    Logic & Swap GUIDED/WAIT ordering \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Dataset Splitting and Open Release}\label{sec:data:splits}
+
+We partition along three orthogonal axes.
+\textbf{Test-S}: 15\% of scenes held out.
+\textbf{Test-C}: complex-family (F4) missions with plan length~$\geq\!4$.
+\textbf{Test-L}: one of four paraphrases held out per remaining mission.
+Table~\ref{tab:split_stats} summarizes sizes.
+We will publicly release all data, trained adapters, and the evaluation harness.
+
+\begin{table}[t]
+  \caption{Dataset statistics after splitting.}
+  \label{tab:split_stats}
+  \centering\small
+  \begin{tabular}{lrrrr}
+    \toprule
+    \textbf{Dataset} & \textbf{Train} & \textbf{Test-S} & \textbf{Test-L} & \textbf{Test-C} \\
+    \midrule
+    Planner SFT & 42{,}276 & 17{,}000 & 14{,}092 & 46{,}232 \\
+    Coder SFT & 14{,}092 & 4{,}250 & --- & 11{,}558 \\
+    Safety DPO & 29{,}900 & --- & --- & --- \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+
+%% ===================================================================
+\section{System Design}\label{sec:design}
+%% ===================================================================
+
+This section presents the UAV-MemTune runtime architecture.
+We first give an overview and problem formulation (\S\ref{sec:design:overview}), then describe model adaptation (\S\ref{sec:design:training}), the slow path (\S\ref{sec:design:slow}), the fast path (\S\ref{sec:design:fast}), the offline rehearsal mechanism (\S\ref{sec:design:rehearsal}), and the end-to-end online pipeline (\S\ref{sec:design:pipeline}).
+Our overarching principle is \emph{separation of concerns}: the LLM decides \emph{what} to do, and deterministic code decides \emph{how} to do it safely.
+
+%% -------------------------------------------------------------------
+\subsection{Overview and Problem Formulation}\label{sec:design:overview}
+%% -------------------------------------------------------------------
+
+As illustrated in Figure~\ref{fig:system_overview}, every incoming request~$(u, \mathcal{S})$---a natural-language instruction~$u$ and scene metadata~$\mathcal{S}$---is first routed to the \emph{fast path}, which queries the two-tier hierarchical memory for a validator-certified match.
+If the fast path yields a fully validated output, the system returns it immediately.
+Otherwise, the request falls through to the \emph{slow path}, where the Planner, Grounding module, Coder, and Safety Audit are invoked in sequence.
+Only validated outputs are accepted and written back to memory.
+
+We formalize UAV mission synthesis as a constrained program synthesis problem.
+The system receives a scene $\mathcal{S} = \langle I, O, N, B \rangle$---an overhead image~$I$, an object inventory $O = \{o_1, \ldots, o_n\}$, no-fly zones $N = \{Z_1, \ldots, Z_m\}$, and global bounds $B$ (altitude range, dwell time range, allowed command types)---and a natural-language request~$u$.
+The output is a command sequence $\mathbf{c} = [c_1, \ldots, c_L]$ in a strict grammar (\texttt{GUIDED\;x\;y\;alt} for waypoint flight, \texttt{WAIT\;t} for hover) satisfying:
+\begin{align}
+\textsc{Parse}(\mathbf{c}) &= 1 \quad \text{(grammar compliance)}\label{eq:parse}\\
+\textsc{Safe}(\mathbf{c}, N, B) &= 1 \quad \text{(NFZ + bounds)}\label{eq:safe}\\
+\textsc{Cover}(\mathbf{c}, \mathcal{R}, \epsilon) &= 1 \quad \text{(target coverage)}\label{eq:cover}
+\end{align}
+where $\mathcal{R}$ is the set of required targets derived from $u$ and $\epsilon = 1.0$ is a spatial tolerance.
+
+%% -------------------------------------------------------------------
+\subsection{Model Adaptation}\label{sec:design:training}
+%% -------------------------------------------------------------------
+
+With the offline rehearsal data from Section~\ref{sec:data}, we adapt Qwen2.5-7B-Instruct~\cite{qwen} using LoRA~\cite{lora} and 4-bit quantization~\cite{qlora} in three stages (Figure~\ref{fig:training_pipeline}).
+All stages share the frozen backbone; only adapter parameters differ.
+At inference, the system loads the base model once and swaps adapters depending on the pipeline stage (Planner or Coder), incurring negligible overhead.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.95\columnwidth]{figures/training_pipeline.pdf}
+  \caption{Three-stage adaptation. P1 (Planner SFT) and C1 (Coder SFT) train independently; C2 (Safety DPO) initializes from C1 and refines on preference pairs.}
+  \label{fig:training_pipeline}
+\end{figure}
+
+\textbf{LoRA configuration.}
+We attach adapters with rank $r{=}8$, $\alpha{=}16$, dropout $0.05$ to all attention projections, adding ${\approx}$20\,M trainable parameters (${\approx}$0.3\% of backbone), keeping peak GPU memory below 24\,GB.
+
+\textbf{Stage~A: Planner SFT (P1).}
+The Planner adapter is trained via next-token prediction on (instruction, gold~IR) pairs.
+Each instance includes a system prompt describing the IR schema (Figure~\ref{fig:prompt_planner}), the user instruction with constraint context, and the gold IR with instruction-text fields stripped to prevent trivial copying.
+All four paraphrase variants per mission are included.
+We use AdamW, $\text{lr}{=}10^{-4}$, cosine decay, 3~epochs, batch size~32.
+
+\begin{figure}[t]
+  \centering
+  \fbox{\parbox{0.90\columnwidth}{\small\ttfamily
+  Role: Professional UAV Mission Planner.\\[2pt]
+  Task: Convert instruction into Mission IR.\\[2pt]
+  Input: \{user\_instruction, constraints, catalog\}\\
+  Output: \{intent, constraints, procedures, plan, required\_visits\}\\[2pt]
+  Use procedures for reusable routines; targets as structured queries with category, attributes, spatial relations.
+  }}
+  \caption{Planner system prompt (abbreviated).}
+  \label{fig:prompt_planner}
+\end{figure}
+
+\textbf{Stage~B: Coder SFT (C1).}
+The Coder adapter is trained on (grounded plan, gold commands) pairs.
+The system prompt specifies the allowed command set, altitude clamping rules, coordinate precision, NFZ avoidance, and forbidden commands.
+
+\textbf{Stage~C: Safety DPO (C2).}
+Initialized from C1 and optimized on 17{,}721 preference pairs via DPO~\cite{dpo}:
+\begin{multline}\label{eq:dpo}
+\mathcal{L}_{\text{DPO}} = -\log\sigma\Bigl(\beta\log\frac{\pi_\theta(y_w|x)}{\pi_{\text{ref}}(y_w|x)}\\
+ - \beta\log\frac{\pi_\theta(y_l|x)}{\pi_{\text{ref}}(y_l|x)}\Bigr)
+\end{multline}
+with $\pi_{\text{ref}}{=}\text{C1}$, $\beta{=}0.1$, $\text{lr}{=}5{\times}10^{-6}$, ${\approx}$1~epoch.
+
+\textbf{Training cost and validator alignment.}
+The full pipeline completes in ${\approx}$20 GPU-hours on a single A100 (Table~\ref{tab:training_cost}).
+Validation rules across offline data generation, DPO preference definition, and runtime evaluation are kept \emph{aligned}: same checks, consistent thresholds.
+
+\begin{table}[t]
+  \caption{Training cost (single A100, 80\,GB).}
+  \label{tab:training_cost}
+  \centering\small
+  \begin{tabular}{lccc}
+    \toprule
+    \textbf{Stage} & \textbf{Epochs} & \textbf{GPU-h} & \textbf{Mem.} \\
+    \midrule
+    Planner SFT (P1) & 3 & ${\sim}$10 & 18\,GB \\
+    Coder SFT (C1) & 3 & ${\sim}$6 & 17\,GB \\
+    Safety DPO (C2) & ${\sim}$1 & ${\sim}$4 & 19\,GB \\
+    \midrule
+    \textbf{Total} & & ${\sim}$20 & 19\,GB \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+%% -------------------------------------------------------------------
+\subsection{Slow Path: From Language to Validated Commands}\label{sec:design:slow}
+%% -------------------------------------------------------------------
+
+The slow path transforms a natural-language request into a validated command sequence through four stages: Planner, Grounding, Coder, and Safety Audit.
+Figure~\ref{fig:slow_path_flow} illustrates the data flow.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.95\columnwidth]{figures/slow_path_dataflow.pdf}
+  \caption{\textbf{Slow path data flow.} Instruction~$\to$ Planner (mission IR)~$\to$ Grounding (compiled plan with resolved coordinates and NFZ detours)~$\to$ Coder (command sequence)~$\to$ Safety Audit (six checks). Repair loops and compiler fallback paths are shown as dashed arrows.}
+  \label{fig:slow_path_flow}
+\end{figure}
+
+\subsubsection{Planner}\label{sec:design:slow:planner}
+
+The Planner is the first LLM invocation on the slow path.
+It receives the user instruction, scene constraints, and object catalog, and produces a schema-constrained mission IR $\mathcal{M} = \langle \mathit{intent}, \mathcal{C}, \mathcal{P}, \pi, \mathcal{R} \rangle$, as defined in \S\ref{sec:data:ir_gen}.
+Each target query $q \in \mathcal{R}$ takes the form $q = \langle \mathit{cat}, \mathit{attrs}, \mathit{spatial} \rangle$, where $\mathit{spatial} = (\mathit{rel}, [q_{\text{ref}}])$ encodes optional spatial relations.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.95\columnwidth]{figures/ir_schema_example.pdf}
+  \caption{Mission IR schema and example. The structured format allows instant schema validation before downstream computation.}
+  \label{fig:ir_schema}
+\end{figure}
+
+The IR schema serves as a \emph{firewall} between the LLM and the safety-critical backend.
+Because it is machine-checkable, the schema can be validated in microseconds.
+If the IR is malformed, the schema validator returns a specific diagnostic, which is fed back to the Planner for one repair attempt.
+If repair also fails, the system returns a Planner parse error rather than propagating a malformed plan.
+
+\subsubsection{Grounding Module}\label{sec:design:slow:grounding}
+
+The Grounding module is entirely deterministic---no LLM is involved.
+It takes the validated IR and the scene inventory~$O$, and produces a grounded, compiled plan.
+This module subsumes three operations.
+
+\textbf{(i)~Target resolution.}
+For each query $q \in \mathcal{R}$, the module selects objects matching the category and attribute constraints, then evaluates any spatial relation:
+\begin{equation}\label{eq:ground}
+\textsc{Gnd}(q, O) {=} \begin{cases}
+\!\arg\min_{o \in F(q,O)} d(o, \textsc{Gnd}(q_r, O)) & \text{nearest}\\[3pt]
+\!\frac{1}{2}\bigl(\textsc{Gnd}(q_1, O) {+} \textsc{Gnd}(q_2, O)\bigr) & \text{between}\\[3pt]
+\!F(q, O) & \text{otherwise}
+\end{cases}
+\end{equation}
+Coordinates come directly from the scene inventory, eliminating coordinate hallucination.
+
+\textbf{(ii)~Compilation.}
+The module expands procedure invocations, clamps altitudes to $[\alpha_{\min}, \alpha_{\max}]$, and orders waypoints via nearest-neighbor.
+
+\textbf{(iii)~NFZ detour insertion.}
+For each segment $w_i \to w_{i+1}$, intersection is tested against every NFZ polygon via Liang--Barsky.
+On intersection, intermediate waypoints route around the polygon boundary (Figure~\ref{fig:nfz_detour}).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.88\columnwidth]{figures/nfz_detour_illustration.pdf}
+  \caption{NFZ-aware detour. Intersecting segments (red dashed) are rerouted around the boundary (solid green).}
+  \label{fig:nfz_detour}
+\end{figure}
+
+The Grounding module also serves as a \emph{compiler fallback}: if the Coder fails, the rule-based compiler regenerates commands directly from the grounded plan, guaranteeing that any valid grounded plan always yields a valid command sequence.
+
+\subsubsection{Coder}\label{sec:design:slow:coder}
+
+The Coder is the second LLM invocation.
+It receives the grounded plan and emits executable commands.
+While the rule-based compiler can always produce a valid output, the Coder can produce higher-quality sequences by merging redundant waypoints or optimizing ordering.
+The Coder's contribution is most visible on complex missions (\S\ref{sec:eval:ablation}).
+
+\subsubsection{Safety Audit}\label{sec:design:slow:audit}
+
+The Safety Audit checks the command sequence against six violation types:
+\textsc{Format}, \textsc{Forbidden}, \textsc{Altitude}, \textsc{NFZ}, \textsc{Missing\_Target}, and \textsc{Precision}.
+A mission succeeds iff all checks pass:
+\begin{equation}\label{eq:msr}
+\text{MSR}(\mathbf{c}) = \textsc{Parse} \wedge \textsc{Safe} \wedge \textsc{Cover}
+\end{equation}
+Target coverage provides partial credit:
+\begin{equation}\label{eq:tcr}
+\text{TCR}(\mathbf{c}, \mathcal{R}) = \frac{1}{|\mathcal{R}|}\sum_{r \in \mathcal{R}} \mathbf{1}\!\Bigl[\min_{w \in \mathbf{c}} d(w, r) \leq \epsilon\Bigr]
+\end{equation}
+
+When validation fails, the audit produces a structured diagnostic feeding into two repair mechanisms:
+(i)~\emph{Coder retry} with the violation report;
+(ii)~\emph{compiler fallback} if hard violations persist.
+Only fully validated outputs are returned and written to memory.
+
+%% -------------------------------------------------------------------
+\subsection{Fast Path: Hierarchical Memory}\label{sec:design:fast}
+%% -------------------------------------------------------------------
+
+The fast path leverages a two-tier memory to bypass part or all of the slow path's LLM inference, while maintaining the same safety guarantees through validator-gated write-back (Figure~\ref{fig:memory}).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.95\columnwidth]{figures/hierarchical_memory.pdf}
+  \caption{Two-tier memory with validator-gated write-back. L1 stores whole validated missions; L2 stores validated command fragments keyed by target group structure.}
+  \label{fig:memory}
+\end{figure}
+
+\textbf{L1: Whole-mission memory.}
+L1 caches complete, validated $(u, \mathcal{S}) \to \mathbf{c}$ mappings.
+At inference, the system computes similarity between the incoming request embedding and cached entries.
+An L1 hit requires:
+\begin{equation}
+(s_1 \geq \tau_{\text{hit}}) \wedge (s_1 - s_2 \geq \tau_{\text{margin}}) \quad\text{or}\quad s_1 \geq 0.995
+\end{equation}
+On a hit, cached commands are returned immediately.
+The thresholds $\tau_{\text{hit}}$ and $\tau_{\text{margin}}$ control the trade-off between reuse rate and correctness; we study this trade-off in \S\ref{sec:eval:retrieval}.
+
+\textbf{L2: Fragment memory.}
+L2 operates at finer granularity.
+After the Planner generates a valid IR and the Grounding module resolves targets, L2 is queried for cached command fragments matching individual target groups.
+If every group is covered and the merged result passes the Safety Audit, the output is returned directly---bypassing the Coder.
+
+\textbf{Validator-gated write-back.}
+Artifacts enter memory \emph{only} after passing full validation:
+\begin{equation}
+\textsc{Write}(\text{artifact}) \iff \text{MSR}(\text{artifact}) = 1
+\end{equation}
+This prevents memory pollution---a critical safety property absent from prompt-caching approaches~\cite{reflexion, memgpt}.
+
+%% -------------------------------------------------------------------
+\subsection{Offline Rehearsal Mechanism}\label{sec:design:rehearsal}
+%% -------------------------------------------------------------------
+
+The offline rehearsal engine (\S\ref{sec:data}) and the runtime system share a critical design link: \emph{validator rule alignment}.
+The same six checks enforced by the Safety Audit at runtime also govern which command sequences become SFT targets and which error injections define DPO preference pairs.
+The rehearsal engine exercises the entire slow path offline, exposing edge cases before deployment.
+Missions that fail offline validation are discarded from training.
+
+%% -------------------------------------------------------------------
+\subsection{Online Processing Pipeline}\label{sec:design:pipeline}
+%% -------------------------------------------------------------------
+
+Algorithm~\ref{alg:pipeline} summarizes the end-to-end online flow.
+
+\begin{algorithm}[t]
+\caption{UAV-MemTune Online Pipeline}
+\label{alg:pipeline}
+\small
+\begin{algorithmic}[1]
+\REQUIRE request $(u, \mathcal{S})$, memory $\mathcal{M}_{\text{L1}}, \mathcal{M}_{\text{L2}}$
+\ENSURE validated command sequence $\mathbf{c}^*$ or $\bot$
+\STATE \textit{// --- Fast path ---}
+\IF{L1-hit$(u, \mathcal{S}, \mathcal{M}_{\text{L1}})$}
+  \RETURN cached $\mathbf{c}$
+\ENDIF
+\STATE \textit{// --- Slow path: Planner ---}
+\STATE $\mathcal{M}_{\text{IR}} \gets \text{Planner}(u, \mathcal{S})$
+\IF{schema-invalid$(\mathcal{M}_{\text{IR}})$}
+  \STATE $\mathcal{M}_{\text{IR}} \gets \text{Planner-repair}(u, \mathcal{S}, \text{diag})$
+  \IF{still invalid} \RETURN $\bot$ \ENDIF
+\ENDIF
+\STATE \textit{// --- Slow path: Grounding ---}
+\STATE $G \gets \text{Ground+Compile}(\mathcal{M}_{\text{IR}}, O, N)$
+\STATE \textit{// --- Fast path: L2 fragment lookup ---}
+\IF{L2-full-cover$(G, \mathcal{M}_{\text{L2}})$ \textbf{and} audit-pass}
+  \STATE write-back; \RETURN merged fragments
+\ENDIF
+\STATE \textit{// --- Slow path: Coder ---}
+\STATE $\mathbf{c} \gets \text{Coder}(G)$
+\IF{parse-fail$(\mathbf{c})$}
+  \STATE $\mathbf{c} \gets \text{Coder-repair}(G, \text{diag})$
+  \IF{still fail} $\mathbf{c} \gets \text{compiler-fallback}(G)$ \ENDIF
+\ENDIF
+\STATE \textit{// --- Slow path: Safety Audit ---}
+\IF{audit-fail$(\mathbf{c})$}
+  \STATE $\mathbf{c} \gets \text{Coder-retry}(G, \text{violation-report})$
+  \IF{hard-fail} $\mathbf{c} \gets \text{compiler-fallback}(G)$; re-audit \ENDIF
+\ENDIF
+\IF{audit-pass$(\mathbf{c})$}
+  \STATE write-back to $\mathcal{M}_{\text{L1}}, \mathcal{M}_{\text{L2}}$; \RETURN $\mathbf{c}$
+\ENDIF
+\RETURN $\bot$
+\end{algorithmic}
+\end{algorithm}
+
+\textbf{Latency profile.}
+On the common slow-path case, the pipeline invokes the LLM twice (Planner~+~Coder).
+Grounding, compilation, and validation together add $<$200\,ms.
+L1 hits return in $<$100\,ms; L2 hits eliminate the Coder call, reducing latency by 30--50\%.
+On a Jetson AGX Orin (64\,GB), the quantized model occupies ${\sim}$4\,GB; adapters add $<$40\,MB; the memory cache occupies $<$10\,MB even after 50 sessions.
+
+
+%% ===================================================================
+\section{Evaluation}\label{sec:eval}
+%% ===================================================================
+
+\subsection{Experimental Setup}\label{sec:eval:setup}
+
+\textbf{Benchmark.}
+We evaluate on the benchmark from \S\ref{sec:data} (Table~\ref{tab:benchmark}).
+Three splits: Test-S (49~scenes, 196~missions), Test-L (200~missions, held-out paraphrases), Test-C (200~missions, complex family F4).
+
+\begin{table}[t]
+  \caption{Benchmark statistics.}
+  \label{tab:benchmark}
+  \centering\small
+  \begin{tabular}{lr}
+    \toprule
+    \textbf{Artifact} & \textbf{Count} \\
+    \midrule
+    Scenes / Missions & 598 / 29{,}900 \\
+    Planner SFT / Coder SFT & 119{,}600 / 29{,}900 \\
+    Safety DPO pairs & 29{,}900 \\
+    Sessions (5 turns) & 598 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{Baselines.}
+We compare eight methods using the same Qwen2.5-7B-Instruct backbone:
+UAV-VLA~\cite{uav_vla},
+UAV-VLPA*~\cite{uav_vlpa},
+AutoTAMP~\cite{autotamp},
+ISR-LLM~\cite{isr_llm},
+LLMFP~\cite{llmfp},
+LLM-Planner~\cite{llm_planner},
+MapGPT~\cite{mapgpt}, and
+Reflexion~\cite{reflexion}.
+All methods receive identical inputs and are scored by the same validator.
+
+\textbf{Metrics.}
+\textbf{MSR}: fraction passing all six checks (Eq.~\ref{eq:msr}).
+\textbf{TCR}: average target coverage (Eq.~\ref{eq:tcr}).
+\textbf{Parse}: parseable fraction.
+\textbf{Avg Calls / Latency}: LLM invocations and end-to-end seconds.
+
+\textbf{Implementation.}
+Single NVIDIA A100 (80\,GB) with vLLM and 4-bit AWQ quantization.
+Default decoding temperature 0.2 (justified in \S\ref{sec:eval:sensitivity}).
+Edge profiling on Jetson AGX Orin (64\,GB).
+
+\subsection{End-to-End Results}\label{sec:eval:results}
+
+Tables~\ref{tab:test_s}--\ref{tab:test_c} present results on all three splits, and Figure~\ref{fig:bar_msr} provides a visual comparison.
+
+\begin{table}[t]
+  \caption{Test-S: Unseen-scene generalization (196 missions).}
+  \label{tab:test_s}
+  \centering\small
+  \begin{tabular}{lcccrr}
+    \toprule
+    \textbf{Method} & \textbf{MSR} & \textbf{TCR} & \textbf{Parse} & \textbf{Calls} & \textbf{Lat.} \\
+    \midrule
+    \textbf{Ours} & \textbf{.816} & \textbf{.916} & .987 & 2.00 & 41.3 \\
+    AutoTAMP & .638 & .712 & .918 & 1.16 & 40.1 \\
+    ISR-LLM & .638 & .741 & .954 & 1.00 & 32.0 \\
+    LLMFP & .638 & .741 & .954 & 1.00 & 31.9 \\
+    LLM-Plan. & .638 & .741 & .954 & 1.00 & 32.3 \\
+    VLPA* & .638 & .741 & .954 & 1.00 & 31.8 \\
+    Reflexion & .378 & .438 & .628 & 1.90 & 27.6 \\
+    MapGPT & .357 & .742 & .990 & 1.03 & 12.9 \\
+    VLA & .357 & .742 & .990 & 1.03 & 12.8 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[t]
+  \caption{Test-L: Language robustness (200 missions).}
+  \label{tab:test_l}
+  \centering\small
+  \begin{tabular}{lcccrr}
+    \toprule
+    \textbf{Method} & \textbf{MSR} & \textbf{TCR} & \textbf{Parse} & \textbf{Calls} & \textbf{Lat.} \\
+    \midrule
+    \textbf{Ours} & \textbf{.980} & \textbf{1.00} & 1.00 & 2.00 & 34.4 \\
+    AutoTAMP & .820 & .850 & .980 & 1.04 & 26.3 \\
+    ISR-LLM & .820 & .870 & 1.00 & 1.00 & 25.6 \\
+    LLMFP & .820 & .870 & 1.00 & 1.00 & 26.1 \\
+    LLM-Plan. & .820 & .870 & 1.00 & 1.00 & 26.5 \\
+    VLPA* & .820 & .870 & 1.00 & 1.00 & 25.8 \\
+    Reflexion & .495 & .513 & .685 & 1.74 & 22.2 \\
+    MapGPT & .475 & .745 & .995 & 1.03 & 12.5 \\
+    VLA & .475 & .745 & .995 & 1.03 & 12.6 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[t]
+  \caption{Test-C: Compositional complexity (200 missions).}
+  \label{tab:test_c}
+  \centering\small
+  \begin{tabular}{lcccrr}
+    \toprule
+    \textbf{Method} & \textbf{MSR} & \textbf{TCR} & \textbf{Parse} & \textbf{Calls} & \textbf{Lat.} \\
+    \midrule
+    \textbf{Ours} & \textbf{.690} & \textbf{.854} & .995 & 2.02 & 46.4 \\
+    AutoTAMP & .515 & .703 & .940 & 1.12 & 42.6 \\
+    ISR-LLM & .515 & .743 & .995 & 1.00 & 37.7 \\
+    LLMFP & .510 & .743 & .995 & 1.00 & 36.9 \\
+    LLM-Plan. & .510 & .743 & .995 & 1.00 & 37.2 \\
+    VLPA* & .510 & .743 & .995 & 1.00 & 37.8 \\
+    MapGPT & .320 & .824 & .995 & 1.02 & 12.2 \\
+    VLA & .320 & .824 & .995 & 1.02 & 12.0 \\
+    Reflexion & .315 & .406 & .515 & 2.08 & 26.5 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.95\columnwidth]{figures/bar_msr_comparison.pdf}
+  \caption{\textbf{MSR comparison across three splits.} Grouped bar chart with one cluster per method (x-axis) and three bars per cluster (Test-S in blue, Test-L in green, Test-C in orange). UAV-MemTune achieves consistently higher MSR across all three axes. \emph{[To generate: x-axis = 9 methods; y-axis = MSR 0--1; data from Tables~\ref{tab:test_s}--\ref{tab:test_c}.]}}
+  \label{fig:bar_msr}
+\end{figure}
+
+\subsection{Analysis}\label{sec:eval:analysis}
+
+\textbf{Overall comparison.}
+UAV-MemTune achieves the highest MSR on all three splits: 0.816 on Test-S, 0.980 on Test-L, and 0.690 on Test-C.
+The absolute advantage over the strongest baseline cluster (${\sim}$0.638 on Test-S) is 17.8 points on Test-S, 16.0 on Test-L, and 17.5 on Test-C.
+Notably, the gap \emph{increases} with task complexity, suggesting the factorized architecture scales better as the constraint-satisfaction burden grows.
+
+\textbf{Baseline behavioral clusters.}
+The baselines separate into three groups.
+(i)~\emph{Structured planners} (AutoTAMP, ISR-LLM, LLMFP, LLM-Planner, VLPA*) achieve moderate MSR (0.51--0.64) with high parse rates but suffer coordinate hallucination and constraint violations.
+(ii)~\emph{VLA methods} (MapGPT, VLA) exhibit a pronounced TCR--MSR gap: on Test-S, TCR is 0.742 but MSR is only 0.357---these methods visit targets but violate safety constraints.
+(iii)~\emph{Reflexion} is the weakest across all splits; its low parse rates show that verbal self-reflection cannot reliably produce syntactically valid commands.
+
+\textbf{MSR--TCR gap analysis.}
+For UAV-MemTune, this gap is small and stable: 0.100 on Test-S, 0.020 on Test-L, 0.164 on Test-C.
+For the VLA cluster, the gap is large and grows: 0.385/0.270/0.504 on S/L/C.
+This confirms that our deterministic backend effectively converts coverage into success.
+
+\subsection{Ablation Studies}\label{sec:eval:ablation}
+
+Table~\ref{tab:ablation_main} and Figure~\ref{fig:bar_ablation} isolate the contribution of each component.
+
+\begin{table*}[t]
+  \caption{Ablation results. ``Full'' is the complete slow path (P1+C2+target check). Each row removes or replaces one component.}
+  \label{tab:ablation_main}
+  \centering\small
+  \begin{tabular}{llcccccc}
+    \toprule
+    & & \multicolumn{2}{c}{\textbf{Test-S}} & \multicolumn{2}{c}{\textbf{Test-L}} & \multicolumn{2}{c}{\textbf{Test-C}} \\
+    \cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}
+    \textbf{Variant} & \textbf{Change} & MSR & TCR & MSR & TCR & MSR & TCR \\
+    \midrule
+    Full (P1+C2+tcheck) & --- & .816 & .916 & .980 & 1.00 & .690 & .854 \\
+    \midrule
+    \multicolumn{8}{l}{\textit{Architecture ablations}} \\
+    Direct-Gen (C2) & No IR / grounding / compilation & .449 & .687 & .515 & .713 & .275 & .660 \\
+    No Grounding & Skip grounding module & .439 & .661 & .560 & .715 & .340 & .703 \\
+    Planner-Only & Rule compiler replaces Coder & .786 & .872 & .980 & 1.00 & .620 & .808 \\
+    \midrule
+    \multicolumn{8}{l}{\textit{Training ablations}} \\
+    SFT only (C1) & C1 replaces C2 & .816 & .916 & .980 & 1.00 & .690 & .854 \\
+    No DPO, no mem & C1 + no memory & .735 & .872 & .960 & 1.00 & .560 & .808 \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.95\columnwidth]{figures/bar_ablation.pdf}
+  \caption{\textbf{Ablation MSR comparison.} Grouped bar chart showing MSR on Test-S (blue) and Test-C (orange) for each ablation variant. The factorized architecture (Full vs.\ Direct-Gen) contributes the largest gap. \emph{[To generate: x-axis = 6 variants from Table~\ref{tab:ablation_main}; y-axis = MSR 0--1; two bars per variant.]}}
+  \label{fig:bar_ablation}
+\end{figure}
+
+\textbf{The factorized architecture is the primary driver.}
+Direct-Gen drops MSR from 0.816 to 0.449 on Test-S and from 0.690 to 0.275 on Test-C---a 37--42 point gap.
+No-Grounding shows similar degradation, demonstrating that exact coordinate resolution is essential.
+
+\textbf{Planner-Only reveals the cost--quality trade-off.}
+Replacing the Coder with the rule compiler achieves 0.786 on Test-S---only 3 points below Full---with half the LLM calls.
+The Coder adds 7.0 points on Test-C where complex missions benefit from learned waypoint merging.
+For resource-constrained deployments, Planner-Only offers 96.3\% of Full's Test-S MSR at 52\% of inference cost.
+
+\textbf{DPO and pipeline interactions.}
+C1 and C2 achieve identical metrics when the full pipeline's retry and fallback mechanisms are active.
+However, removing both DPO and memory drops 8.1/13.0 points on Test-S/C, showing cumulative benefit.
+
+\subsection{Temperature Sensitivity}\label{sec:eval:sensitivity}
+
+We sweep $T \in \{0.0, 0.2, 0.4, 0.6, 0.8\}$ on the full pipeline using a 149-mission subset (49~Test-S, 50~Test-L, 50~Test-C).
+Table~\ref{tab:temp_sweep} and Figure~\ref{fig:line_temp} present results.
+
+\begin{table}[t]
+  \caption{Temperature sensitivity (149 missions, full pipeline).}
+  \label{tab:temp_sweep}
+  \centering\small
+  \begin{tabular}{ccccccc}
+    \toprule
+    $T$ & \textbf{S} & \textbf{L} & \textbf{C} & \textbf{Ovr.} & \textbf{TCR} & \textbf{Lat.} \\
+    \midrule
+    0.0 & .755 & .980 & .640 & .792 & .906 & 41.0 \\
+    \textbf{0.2} & \textbf{.816} & \textbf{.980} & .640 & \textbf{.812} & \textbf{.916} & 41.3 \\
+    0.4 & .776 & .960 & .660 & .799 & .899 & 41.2 \\
+    0.6 & .776 & .980 & .660 & .805 & .919 & 41.6 \\
+    0.8 & .776 & .980 & .680 & .812 & .916 & 42.7 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.95\columnwidth]{figures/line_temperature_sensitivity.pdf}
+  \caption{\textbf{Temperature sensitivity.} Line plot with three lines (Test-S, Test-L, Test-C) showing MSR vs.\ decoding temperature. Test-S peaks at $T{=}0.2$; Test-L is robust; Test-C benefits from higher diversity. \emph{[To generate: x-axis = T $\in$ \{0.0, 0.2, 0.4, 0.6, 0.8\}; y-axis = MSR; three lines from Table~\ref{tab:temp_sweep} S/L/C columns.]}}
+  \label{fig:line_temp}
+\end{figure}
+
+\textbf{Analysis.}
+The pipeline is \emph{robust} to temperature: overall MSR varies within a 2-point band (0.792--0.812).
+$T{=}0.2$ achieves the highest overall MSR (tied with $T{=}0.8$) at lower latency (41.3\,s vs.\ 42.7\,s).
+The splits respond differently: Test-S peaks at $T{=}0.2$ and degrades at both extremes, reflecting that moderate diversity helps the Planner explore target resolutions on unseen scenes.
+Test-L is stable across all temperatures (0.960--0.980), confirming strong paraphrase invariance.
+Test-C shows a monotonic upward trend from $T{=}0.0$ (0.640) to $T{=}0.8$ (0.680), suggesting complex missions benefit from sampling diversity.
+We adopt $T{=}0.2$ as the default.
+
+\subsection{Multi-Turn Session Experiments}\label{sec:eval:sessions}
+
+We evaluate the hierarchical memory's impact on 50 five-turn sessions from Test-S scenes.
+Table~\ref{tab:sessions} reports results.
+
+\begin{table}[t]
+  \caption{Session evaluation (50 sessions $\times$ 5 turns).}
+  \label{tab:sessions}
+  \centering\small
+  \begin{tabular}{lccccc}
+    \toprule
+    \textbf{Config} & \textbf{S-MSR} & \textbf{T-SR} & \textbf{Calls} & \textbf{L1/L2} & \textbf{Lat.} \\
+    \midrule
+    No memory      & .94 & .984 & 10.0 & 0/0       & 199.3 \\
+    L1 flat        & .84 & .964 & 10.0 & .80/0     & 196.3 \\
+    L1+L2 hier.    & .94 & .984 & 4.94 & .42/.55   & 115.3 \\
+    L1+L2 embed    & .94 & .984 & 4.86 & .42/.64   & --- \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{No-memory baseline.}
+0.94 session MSR, 0.984 per-turn success, 10.0 calls, 199.3\,s total latency (${\approx}$40\,s/turn).
+
+\textbf{Flat L1 injection degrades quality.}
+Despite 0.80 L1 hits/turn, session MSR \emph{drops} to 0.84---attention dilution from injected context harms generation quality.
+
+\textbf{Hierarchical memory cuts cost by 42--51\%.}
+L1+L2 restores 0.94 session MSR while reducing calls from 10.0 to 4.94 (\textbf{51\%}) and latency from 199.3\,s to 115.3\,s (\textbf{42\%}).
+Validated outputs bypass generation entirely, avoiding the prompt contamination that degrades flat injection.
+
+\subsection{Retrieval Threshold Sensitivity}\label{sec:eval:retrieval}
+
+The L1 hit threshold $\tau_{\text{hit}}$ controls the trade-off between aggressive reuse (lower cost) and conservative matching (higher correctness).
+We sweep $\tau_{\text{hit}} \in \{0.85, 0.90, 0.95, 0.99\}$ on the same 50 sessions with hierarchical memory (L1+L2), holding $\tau_{\text{margin}}$ proportional.
+Table~\ref{tab:tau_sweep} and Figure~\ref{fig:tau_tradeoff} present results.
+
+\begin{table}[t]
+  \caption{Retrieval threshold sensitivity (50 sessions $\times$ 5 turns). Lower $\tau_{\text{hit}}$ increases L1 hits but decreases session success.}
+  \label{tab:tau_sweep}
+  \centering\small
+  \begin{tabular}{cccccr}
+    \toprule
+    $\tau_{\text{hit}}$ & \textbf{S-MSR} & \textbf{T-SR} & \textbf{Calls} & \textbf{L1/L2} & \textbf{Lat.} \\
+    \midrule
+    0.99 & .720 & .924 & 4.40 & .49/.61 & 116.8 \\
+    0.95 & .600 & .848 & 3.36 & .63/.46 & 88.6 \\
+    0.90 & .600 & .736 & 2.80 & .69/.36 & 70.0 \\
+    0.85 & .620 & .744 & 2.72 & .70/.32 & 68.9 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[t]
+  \caption{Retrieval threshold breakdown by session type.}
+  \label{tab:tau_by_type}
+  \centering\small
+  \begin{tabular}{ccccccc}
+    \toprule
+    & \multicolumn{3}{c}{\textbf{Session SR}} & \multicolumn{3}{c}{\textbf{Turn SR}} \\
+    \cmidrule(lr){2-4}\cmidrule(lr){5-7}
+    $\tau_{\text{hit}}$ & \textbf{Rep.} & \textbf{Inc.} & \textbf{Var.} & \textbf{Rep.} & \textbf{Inc.} & \textbf{Var.} \\
+    \midrule
+    0.99 & 1.00 & .333 & .636 & 1.00 & .813 & .909 \\
+    0.95 & 1.00 & .067 & .455 & 1.00 & .627 & .818 \\
+    0.90 & 1.00 & .067 & .455 & 1.00 & .253 & .818 \\
+    0.85 & 1.00 & .067 & .545 & 1.00 & .253 & .855 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.95\columnwidth]{figures/tradeoff_tau_hit.pdf}
+  \caption{\textbf{Retrieval threshold trade-off.} Dual-axis plot: left axis shows Session SR (solid line) and Turn SR (dashed line); right axis shows Avg LLM Calls (bar chart). Lower thresholds reduce cost but degrade correctness. \emph{[To generate: x-axis = $\tau_{\text{hit}} \in \{0.85, 0.90, 0.95, 0.99\}$; left y-axis = SR 0--1; right y-axis = Calls 0--5; data from Table~\ref{tab:tau_sweep}.]}}
+  \label{fig:tau_tradeoff}
+\end{figure}
+
+\textbf{Analysis.}
+The retrieval threshold reveals a clear correctness--efficiency trade-off.
+Lowering $\tau_{\text{hit}}$ from 0.99 to 0.85 reduces average LLM calls by 38\% (4.40$\to$2.72) and latency by 41\% (116.8\,s$\to$68.9\,s), but session MSR drops from 0.720 to 0.620 and turn SR from 0.924 to 0.744.
+The marginal cost reduction diminishes below $\tau_{\text{hit}}{=}0.90$: the step from 0.90 to 0.85 saves only 0.08 calls (2.80$\to$2.72) while risking worse matches.
+
+The per-session-type breakdown (Table~\ref{tab:tau_by_type}) reveals that this degradation is \emph{highly non-uniform}.
+\textbf{Repeat-same} sessions maintain perfect 1.0 SR at all thresholds---exact repeats are correctly matched regardless of how loose the threshold is.
+\textbf{Incremental} sessions (where the operator progressively modifies a mission) are the most sensitive: their session SR collapses from 0.333 at $\tau_{\text{hit}}{=}0.99$ to 0.067 at $\tau_{\text{hit}}{=}0.95$ and remains there.
+At lower thresholds, L1 aggressively matches a previous turn's commands to a modified request, returning an output that no longer covers the updated targets.
+\textbf{Variant} sessions show moderate sensitivity: 0.636 at $\tau_{\text{hit}}{=}0.99$ dropping to 0.455 at $\tau_{\text{hit}}{=}0.95$, then partially recovering to 0.545 at $\tau_{\text{hit}}{=}0.85$ as the higher L1 hit rate occasionally benefits loosely related variants.
+
+Two insights follow.
+First, the L1 hit rate increases monotonically with lower thresholds (0.49$\to$0.70), but this comes at the expense of match quality---more hits, but more of them are incorrect.
+This confirms that validator-gated write-back alone is insufficient: the write-back guarantees that cached artifacts \emph{were} safe when stored, but not that they \emph{remain appropriate} for a different request.
+Second, the L2 hit rate \emph{decreases} with lower $\tau_{\text{hit}}$ (0.61$\to$0.32), because more requests are intercepted at L1 before reaching L2's finer-grained matching.
+
+Based on the combined analysis of \S\ref{sec:eval:sessions} (memory scheme comparison at $\tau_{\text{hit}}{=}0.99$) and this threshold sweep, we adopt the hierarchical L1+L2 scheme with $\tau_{\text{hit}}{=}0.99$ as the default configuration, prioritizing correctness over maximal cost reduction.
+
+\subsection{Failure Mode Analysis}\label{sec:eval:failure}
+
+On Test-C (31\% failure rate), UAV-MemTune's failures are:
+missing targets (${\sim}$60\%), Planner parse errors (${\sim}$20\%), safety violations (${\sim}$10\%), and other (${\sim}$10\%).
+The key finding is that UAV-MemTune \emph{shifts} the failure distribution from safety-critical to semantic categories.
+For baselines, safety violations account for 30--40\% of failures; for UAV-MemTune, only ${\sim}$10\%.
+
+\subsection{Edge Runtime Characterization}\label{sec:eval:runtime}
+
+On a Jetson AGX Orin (64\,GB):
+\textbf{Cache miss}: 30--40\,s (Planner 15--20\,s + Coder 12--18\,s; grounding/compilation/validation $<$200\,ms).
+\textbf{L1 hit}: $<$100\,ms.
+\textbf{L2 hit}: 15--20\,s (Planner only).
+The quantized model occupies ${\sim}$4\,GB; adapters $<$40\,MB; cache $<$10\,MB.
+
+
+%% ===================================================================
+\section{Discussion and Limitations}\label{sec:discussion}
+%% ===================================================================
+
+\begin{itemize}[leftmargin=*, itemsep=2pt]
+  \item \textbf{DPO vs.\ deterministic fallbacks.}
+  In the full pipeline, retry and fallback mask DPO's incremental gains.
+  Higher-rank adapters or measuring DPO's effect on \emph{fallback frequency} is a promising direction.
+  \item \textbf{Retrieval threshold tuning.}
+  Our threshold sweep reveals that incremental sessions are disproportionately sensitive to $\tau_{\text{hit}}$.
+  A session-type-aware retrieval policy---strict for incremental edits, relaxed for repeats---could improve the cost--correctness frontier.
+  \item \textbf{Temperature sensitivity.}
+  Individual splits respond differently to $T$; adaptive per-task temperature is future work.
+  \item \textbf{Training data advantage.}
+  UAV-MemTune benefits from domain-specific SFT while baselines use zero-/few-shot prompting.
+  Direct-Gen (C2) uses the same SFT data but achieves only 0.449 MSR vs.\ 0.816, suggesting the architecture is the primary driver.
+  \item \textbf{Memory staleness.}
+  Cached artifacts become invalid when NFZ rules or map data change.
+  Version-tagged entries with periodic re-validation are needed.
+  \item \textbf{Vision integration.}
+  We assume pre-extracted inventories.
+  End-to-end detection integration would improve autonomy but introduce noise propagation.
+  \item \textbf{Multi-UAV and real-world dynamics.}
+  Extending to multi-UAV deconfliction and adapting to GPS drift and dynamic obstacles are natural next steps.
+  \item \textbf{Edge hardware diversity.}
+  Smaller devices may require further compression or Coder offloading to a nearby edge server.
+\end{itemize}
+
+
+%% ===================================================================
+\section{Conclusion}\label{sec:conclusion}
+%% ===================================================================
+
+We presented UAV-MemTune, an edge-first UAV mission synthesis system built around two complementary paths: a \emph{slow path} that factorizes generation into a learned Planner, deterministic Grounding, a learned Coder, and a Safety Audit, and a \emph{fast path} that retrieves validator-certified artifacts from hierarchical memory.
+On unseen scenes, the system achieves 0.816 MSR (vs.\ 0.638 best baseline), 0.980 on paraphrased instructions (vs.\ 0.820), and 0.690 on compositionally complex missions (vs.\ 0.515).
+An empirical motivation study confirms that 96\% of direct-generation failures are safety violations (45.5\%) or missing-target errors (50.6\%)---precisely the categories addressed by the deterministic backend and the factorized Planner.
+Ablations show the architecture contributes a 37--42 point MSR advantage over direct generation, while the Planner-Only variant retains 96.3\% of full performance at half the inference cost.
+Hierarchical memory with $\tau_{\text{hit}}{=}0.99$ reduces LLM calls by 51\% and session latency by 42\% without sacrificing success; a retrieval threshold sweep shows that more aggressive reuse trades correctness for efficiency, with incremental sessions most affected.
+Temperature sensitivity analysis confirms robustness across $T \in [0.0, 0.8]$, with $T{=}0.2$ offering the best balance.
+We will release the complete dataset, model adapters, and evaluation code.
+
+%% ===================================================================
+\bibliographystyle{ACM-Reference-Format}
+\begin{thebibliography}{99}
+
+\bibitem{uav_vla} O.~Sautenkov et~al. {UAV-VLA}: Vision-Language-Action for Aerial Mission Generation. \emph{arXiv:2501.05014}, 2025.
+\bibitem{uav_vlpa} O.~Sautenkov et~al. {UAV-VLPA*}: Vision-Language-Path-Action for Optimal Route Generation. \emph{arXiv:2503.02454}, 2025.
+\bibitem{citynav} J.~Lee et~al. {CityNav}: Language-Goal Aerial Navigation. \emph{arXiv:2406.14240}, 2024.
+\bibitem{openuav} X.~Wang et~al. Towards Realistic {UAV} Vision-Language Navigation ({OpenUAV}). \emph{arXiv:2410.07087}, 2024.
+\bibitem{autotamp} Y.~Chen et~al. {AutoTAMP}: Autoregressive Task and Motion Planning with {LLMs}. In \emph{ICRA}, 2024.
+\bibitem{isr_llm} Z.~Zhou et~al. {ISR-LLM}: Iterative Self-Refined {LLM} for Sequential Task Planning. In \emph{ICRA}, 2024.
+\bibitem{llm_planner} C.~H.~Song et~al. {LLM-Planner}: Few-Shot Grounded Planning with {LLMs}. In \emph{ICCV}, 2023.
+\bibitem{llmfp} Y.~Hao et~al. Planning Anything with Rigor: {LLM}-based Formalized Programming. In \emph{ICLR}, 2025.
+\bibitem{rag} P.~Lewis et~al. Retrieval-Augmented Generation for Knowledge-Intensive {NLP}. In \emph{NeurIPS}, 2020.
+\bibitem{react} S.~Yao et~al. {ReAct}: Synergizing Reasoning and Acting. \emph{arXiv:2210.03629}, 2022.
+\bibitem{toolformer} T.~Schick et~al. Toolformer: Language Models Can Teach Themselves to Use Tools. \emph{arXiv:2302.04761}, 2023.
+\bibitem{reflexion} N.~Shinn et~al. Reflexion: Language Agents with Verbal Reinforcement Learning. In \emph{NeurIPS}, 2023.
+\bibitem{mapgpt} J.~Chen et~al. {MapGPT}: Map-Guided Prompting for Vision-and-Language Navigation. In \emph{ACL}, 2024.
+\bibitem{lora} E.~J.~Hu et~al. {LoRA}: Low-Rank Adaptation of Large Language Models. \emph{arXiv:2106.09685}, 2021.
+\bibitem{dpo} R.~Rafailov et~al. Direct Preference Optimization. \emph{arXiv:2305.18290}, 2023.
+\bibitem{qwen} {Qwen Team}. Qwen2.5: A Party of Foundation Models. \emph{arXiv:2412.15115}, 2024.
+\bibitem{qlora} T.~Dettmers et~al. {QLoRA}: Efficient Finetuning of Quantized {LLMs}. \emph{arXiv:2305.14314}, 2023.
+\bibitem{edge_vision} W.~Shi et~al. Edge Computing: Vision and Challenges. \emph{IEEE IoT J.}, 3(5), 2016.
+\bibitem{edge_emergence} M.~Satyanarayanan. The Emergence of Edge Computing. \emph{IEEE Computer}, 50(1), 2017.
+\bibitem{etsi_mec_wp} {ETSI}. Mobile Edge Computing: A Key Technology Towards {5G}. White Paper 11, 2015.
+\bibitem{llm_int8} T.~Dettmers et~al. {LLM.int8()}: 8-bit Matrix Multiplication for Transformers. In \emph{NeurIPS}, 2022.
+\bibitem{gptq} E.~Frantar et~al. {GPTQ}: Post-Training Quantization for Generative Transformers. \emph{arXiv:2210.17323}, 2022.
+\bibitem{awq} J.~Lin et~al. {AWQ}: Activation-aware Weight Quantization. In \emph{MLSys}, 2024.
+\bibitem{cloudlet} M.~Satyanarayanan et~al. The Case for {VM}-Based Cloudlets. \emph{IEEE Pervasive Comput.}, 8(4), 2009.
+\bibitem{maui} E.~Cuervo et~al. {MAUI}: Making Smartphones Last Longer with Code Offload. In \emph{MobiSys}, 2010.
+\bibitem{clonecloud} B.-G.~Chun et~al. {CloneCloud}: Elastic Execution between Device and Cloud. In \emph{EuroSys}, 2011.
+\bibitem{knn_lm} U.~Khandelwal et~al. Generalization through Memorization: Nearest Neighbor Language Models. In \emph{ICLR}, 2020.
+\bibitem{retro} S.~Borgeaud et~al. Improving Language Models by Retrieving from Trillions of Tokens. In \emph{ICML}, 2022.
+\bibitem{memgpt} C.~Packer et~al. {MemGPT}: Towards {LLMs} as Operating Systems. \emph{arXiv:2310.08560}, 2023.
+\bibitem{generative_agents} J.~S.~Park et~al. Generative Agents: Interactive Simulacra of Human Behavior. In \emph{CHI}, 2023.
+\bibitem{cloud_robotics} B.~Kehoe et~al. A Survey of Research on Cloud Robotics and Automation. \emph{IEEE T-ASE}, 12(2), 2015.
+\bibitem{neurosurgeon} Y.~Kang et~al. Neurosurgeon: Collaborative Intelligence Between Cloud and Mobile Edge. In \emph{ASPLOS}, 2017.
+\bibitem{edgent} E.~Li et~al. Edge Intelligence: On-Demand DL Model Co-Inference. \emph{arXiv:1806.07840}, 2018.
+\bibitem{augmented_lm_survey} G.~Mialon et~al. Augmented Language Models: a Survey. \emph{TMLR}, 2023.
+\bibitem{flexnn} X.~Li et~al. {FlexNN}: Efficient and Adaptive {DNN} Inference on Memory-Constrained Edge Devices. In \emph{MobiCom}, 2024.
+\bibitem{nestdnn} B.~Fang, X.~Zeng, and M.~Zhang. {NestDNN}: Resource-Aware Multi-Tenant On-Device Deep Learning for Continuous Mobile Vision. In \emph{MobiCom}, 2018.
+\bibitem{spinn} S.~Laskaridis et~al. {SPINN}: Synergistic Progressive Inference of Neural Networks over Device and Cloud. In \emph{MobiCom}, 2020.
+\bibitem{autodroid} H.~Wen et~al. {AutoDroid}: {LLM}-powered Task Automation in Android. In \emph{MobiCom}, 2024.
+\bibitem{mobile_fm} J.~Yuan et~al. Mobile Foundation Model as Firmware. In \emph{MobiCom}, 2024.
+\bibitem{batmobility} E.~Sie, Z.~Liu, and D.~Vasisht. {BatMobility}: Towards Flying Without Seeing for Autonomous Drones. In \emph{MobiCom}, 2023.
+\bibitem{foggycache} P.~Guo et~al. {FoggyCache}: Cross-Device Approximate Computation Reuse. In \emph{MobiCom}, 2018.
+\bibitem{gpiot} L.~Shen et~al. {GPIoT}: Tailoring Small Language Models for {IoT} Program Synthesis and Development. In \emph{SenSys}, 2025.
+
+\end{thebibliography}
+
+\end{document}

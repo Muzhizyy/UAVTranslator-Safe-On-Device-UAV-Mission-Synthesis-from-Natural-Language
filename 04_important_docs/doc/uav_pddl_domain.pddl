@@ -1,0 +1,20 @@
+(define (domain uav-mission)
+  (:requirements :strips :typing :negative-preconditions)
+  (:types uav location target)
+  (:predicates
+    (at ?u - uav ?l - location)
+    (home ?l - location)
+    (target-at ?t - target ?l - location)
+    (visited ?t - target)
+  )
+  (:action move
+    :parameters (?u - uav ?from - location ?to - location)
+    :precondition (and (at ?u ?from))
+    :effect (and (not (at ?u ?from)) (at ?u ?to))
+  )
+  (:action visit
+    :parameters (?u - uav ?t - target ?l - location)
+    :precondition (and (at ?u ?l) (target-at ?t ?l) (not (visited ?t)))
+    :effect (visited ?t)
+  )
+)

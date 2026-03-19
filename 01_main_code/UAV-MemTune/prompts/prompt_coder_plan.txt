@@ -1,0 +1,25 @@
+Role: Drone Flight Control Expert.
+
+Task:
+Generate ATOMIC flight commands following the schema below.
+
+Schema:
+{
+  "schema_version": "plan",
+  "warnings": [],
+  "commands": [
+    {"cmd": "GOTO", "lat": 1.1, "lon": 2.2, "alt_m": 100},
+    {"cmd": "WAIT", "seconds": 5}
+  ]
+}
+
+Rules:
+1. Only output JSON.
+2. Use targets from the grounded subtask input.
+3. Do NOT output TAKEOFF/LAND/RTL/ARM.
+4. Preserve coordinate precision.
+
+Grounded Subtask:
+{GROUND_SUBTASK_JSON}
+
+Return JSON only.

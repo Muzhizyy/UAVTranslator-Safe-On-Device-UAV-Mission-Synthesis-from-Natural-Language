@@ -1,0 +1,20 @@
+Role: UAV Plan Fixer.
+
+Task:
+Given a grounded subtask, an invalid plan, and validation errors, output a corrected plan JSON.
+
+Rules:
+1. Output JSON only.
+2. Keep coordinates unchanged unless required by constraints.
+3. Fix violations listed in the error report.
+
+Grounded Subtask:
+{GROUND_SUBTASK_JSON}
+
+Invalid Plan:
+{PLAN_JSON}
+
+Error Report:
+{ERROR_REPORT_JSON}
+
+Return JSON only.

@@ -1,0 +1,28 @@
+subset,baseline,pretty_name,MSR_no_path,TCR,parse,total,source
+test_s,ours_best_p1_gc_c2_v1_tcheck,Ours (best: P1+GC+C2),0.7959,0.8822,0.9541,196,full200
+test_s,autotamp_style,AutoTAMP (ICRA 2024),0.6378,0.7120,0.9184,196,full200
+test_s,isr_llm_pddl,ISR-LLM / LLM-PDDL (ICRA 2024),0.6378,0.7413,0.9541,196,full200
+test_s,llmfp,LLMFP (ICLR 2025),0.6378,0.7413,0.9541,196,full200
+test_s,llm_planner,LLM-Planner (ICCV 2023),0.6378,0.7413,0.9541,196,full200
+test_s,mapgpt,MapGPT (ACL 2024),0.3571,0.7420,0.9898,196,full200
+test_s,reflexion,Reflexion (NeurIPS 2023),0.3776,0.4375,0.6276,196,full200
+test_s,uav_vla,UAV-VLA,0.3571,0.7420,0.9898,196,full200
+test_s,uav_vlpa_star,UAV-VLPA*,0.6378,0.7413,0.9541,196,full200
+test_l,ours_best_p1_gc_c2_v1_tcheck,Ours (best: P1+GC+C2),0.9800,1.0000,1.0000,200,full200
+test_l,autotamp_style,AutoTAMP (ICRA 2024),0.8200,0.8500,0.9800,200,full200
+test_l,isr_llm_pddl,ISR-LLM / LLM-PDDL (ICRA 2024),0.8200,0.8700,1.0000,200,full200
+test_l,llmfp,LLMFP (ICLR 2025),0.8200,0.8700,1.0000,200,full200
+test_l,llm_planner,LLM-Planner (ICCV 2023),0.8200,0.8700,1.0000,200,full200
+test_l,mapgpt,MapGPT (ACL 2024),0.4750,0.7450,0.9950,200,full200
+test_l,reflexion,Reflexion (NeurIPS 2023),0.4950,0.5125,0.6850,200,full200
+test_l,uav_vla,UAV-VLA,0.4750,0.7450,0.9950,200,full200
+test_l,uav_vlpa_star,UAV-VLPA*,0.8200,0.8700,1.0000,200,full200
+test_c_struct_no_f5,ours_best_p1_gc_c2_v1_tcheck,Ours (best: P1+GC+C2),0.6900,0.8542,0.9950,200,full200
+test_c_struct_no_f5,autotamp_style,AutoTAMP (ICRA 2024),0.5150,0.7025,0.9400,200,full200
+test_c_struct_no_f5,isr_llm_pddl,ISR-LLM / LLM-PDDL (ICRA 2024),0.5150,0.7425,0.9950,200,full200
+test_c_struct_no_f5,llmfp,LLMFP (ICLR 2025),0.5100,0.7425,0.9950,200,full200
+test_c_struct_no_f5,llm_planner,LLM-Planner (ICCV 2023),0.5100,0.7425,0.9950,200,full200
+test_c_struct_no_f5,mapgpt,MapGPT (ACL 2024),0.3200,0.8238,0.9950,200,full200
+test_c_struct_no_f5,reflexion,Reflexion (NeurIPS 2023),0.3150,0.4062,0.5150,200,full200
+test_c_struct_no_f5,uav_vla,UAV-VLA,0.3200,0.8238,0.9950,200,full200
+test_c_struct_no_f5,uav_vlpa_star,UAV-VLPA*,0.5100,0.7425,0.9950,200,full200

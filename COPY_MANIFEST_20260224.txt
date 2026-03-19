@@ -1,0 +1,45 @@
+clean-project 复制清单（仅复制，未删除、未测试）
+
+源目录：/root/autodl-tmp/zyy
+目标目录：/root/autodl-tmp/zyy/clean-project
+
+已复制内容：
+1) 01_main_code/UAV-MemTune
+   - 主代码目录与基础运行文件（agents/baselines/core/utils/...）
+
+2) 02_experiment_code
+   - UAV-MemTune/scripts
+   - 顶层实验编排脚本（run_*.sh/run_*.py/monitor_*.sh/monitor_*.py/train_uav_v2_fixed_all.sh）
+
+3) 03_experiment_results/UAV-MemTune
+   - output_eval* 目录
+   - output_analysis_pipeline_drops.json(+parts)
+   - output_planner_overfit_* 结果文件
+
+4) 04_important_docs/doc
+   - 论文与实验文档目录
+
+5) 05_configs/uav_v2_fixed_auto
+   - 训练配置
+
+6) 06_adapters/uav_v2_fixed
+   - planner/P1_sft_lora
+   - coder/C1_sft_lora
+   - coder/C2*（全部现有C2目录）
+
+7) 07_data
+   - finetune_raw_v2_fixed
+   - finetune_raw_v2_fixed_dpo_*
+   - UAV-MemTune/data 快照
+
+说明：
+- 按要求未在 clean-project 下执行可运行性测试。
+
+目录体积：
+36K	/root/autodl-tmp/zyy/clean-project/05_configs
+768K	/root/autodl-tmp/zyy/clean-project/02_experiment_code
+2.4M	/root/autodl-tmp/zyy/clean-project/04_important_docs
+369M	/root/autodl-tmp/zyy/clean-project/03_experiment_results
+783M	/root/autodl-tmp/zyy/clean-project/01_main_code
+3.7G	/root/autodl-tmp/zyy/clean-project/06_adapters
+4.2G	/root/autodl-tmp/zyy/clean-project/07_data

@@ -1,0 +1,67 @@
+# UAV-VLA-Agent-Nano Default Configuration
+
+# API Configuration
+api:
+  dashscope_key: ${DASHSCOPE_API_KEY}  # Set in environment variable
+
+# Model Configuration
+models:
+  text: qwen-max
+  vision: qwen-vl-max
+
+# System Configuration
+system:
+  name: UAV-MemTune
+  version: 2.0.0
+  log_level: INFO
+  max_samples: 1
+
+# Pipeline Configuration
+pipeline_version: v2
+enable_stats: true
+
+# Retrieval Configuration
+max_total_objects: 120
+max_per_type: 20
+max_per_query: 20
+tau_hit: 0.82
+tau_margin: 0.05
+top_k: 5
+
+embedding:
+  provider: dashscope
+  model: text-embedding-v1
+  index_path: ./data/embedding/index.faiss
+
+# Path Configuration
+paths:
+  data_dir: ./data
+  output_dir: ./output
+  memory_dir: ./data/memory
+  missions_dir: ./data/missions
+  images_dir: ./data/images
+  logs_dir: ./logs
+  default_image: ./data/images/1.jpg
+
+# Task Configuration
+task:
+  default_height: 100  # meters
+  default_action_type: circle
+  coordinate_system: latlon
+
+# Memory Configuration
+memory:
+  enabled: true
+  max_recall_results: 5
+  similarity_threshold: 0.3
+  confidence_threshold: 0.5
+
+# Processing Configuration
+processing:
+  object_detection:
+    max_objects: 10
+    default_types: [building, parking lot, road, vehicle]
+
+  flight_planning:
+    max_waypoints: 20
+    safety_margin: 50  # meters
